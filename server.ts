@@ -61,20 +61,11 @@ export function cardDirective(request: { target?: string; phase?: Phase; cardId?
 }
 const envListOutputSchema = z.looseObject({ variables: z.array(z.looseObject({ name: z.string() })) });
 const envValueOutputSchema = z.looseObject({ name: z.string(), value: z.string().nullable() });
+// Keep the migration indices used by existing installations of the Handoff fork.
 export const legacyMigrations = ['CREATE TABLE IF NOT EXISTS status_cache (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS local_versions (key TEXT PRIMARY KEY, at INTEGER NOT NULL, value TEXT NOT NULL)',
     'CREATE TABLE IF NOT EXISTS project_modes (project_id TEXT PRIMARY KEY, enabled INTEGER NOT NULL, updated_at INTEGER NOT NULL)',
-    'CREATE TABLE strict_runs (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, base_root TEXT NOT NULL, base_sha TEXT NOT NULL, current_package TEXT)',
-    'CREATE TABLE strict_run_plan_packages (id TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), value TEXT NOT NULL)',
-    'CREATE TABLE strict_run_reviews (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
-    'CREATE TABLE strict_run_acceptances (id TEXT PRIMARY KEY, package_id TEXT NOT NULL UNIQUE REFERENCES strict_run_plan_packages(id), review_id TEXT NOT NULL UNIQUE REFERENCES strict_run_reviews(id), value TEXT NOT NULL)',
-    'CREATE TABLE strict_run_progress (package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), task_id TEXT NOT NULL, PRIMARY KEY (package_id, task_id))',
-    'CREATE TABLE strict_run_change_requests (id TEXT PRIMARY KEY, package_id TEXT NOT NULL REFERENCES strict_run_plan_packages(id), value TEXT NOT NULL)',
-    'ALTER TABLE strict_runs ADD COLUMN host_id TEXT',
-    'ALTER TABLE strict_runs ADD COLUMN block_reason TEXT',
-    'CREATE TABLE strict_run_baselines (acceptance_id TEXT NOT NULL REFERENCES strict_run_acceptances(id), task_id TEXT NOT NULL, probe TEXT NOT NULL, baseline TEXT NOT NULL, PRIMARY KEY (acceptance_id, task_id))',
-    'CREATE TABLE strict_run_leases (key TEXT PRIMARY KEY, run_id TEXT NOT NULL REFERENCES strict_runs(id), attempt INTEGER NOT NULL, value TEXT NOT NULL, state TEXT NOT NULL, receipt TEXT, reason TEXT, UNIQUE(run_id, attempt))',
-    "CREATE UNIQUE INDEX strict_run_active_lease ON strict_run_leases (run_id) WHERE state <> 'revoked'"];
+    ...Array<string>(11).fill('SELECT 1')];
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
@@ -187,22 +178,23 @@ export default async function plugin(bb: BbPluginApi) {
       patch:(worker:string,attempt:string,sha:string,m:Manifest)=>host.call('preparePatch',{...scope,worker,attempt,sha,exclude:m.documents.map(d=>d.path)},{hostId:run.hostId}),
       apply:(id:string,recover:boolean)=>host.call('applyPatch',{...scope,id,recover},{hostId:run.hostId}),
       checkpoint:async(docs: Parameters<typeof context.write>[1])=>{
-      const {root,hostId}=await planHost(run);
-      if(!context.branch)throw new Error('Ветка Run не определена.');
-      return (await host.call('checkpointGroup',{root,docs,branch:context.branch},{hostId})).sha;
-    }};
+        const {root,hostId}=await planHost(run);
+        if(!context.branch)throw new Error('Ветка Run не определена.');
+        const base=reviewer.read<string>(run,'execution','base');
+        if(run.candidate && !base)throw new Error('Нет сохранённого снимка Run.');
+        const accepted=run.candidate && base ? {runId:run.id,base,candidate:run.candidate,proof:await reviewer.commitProof(run,bb)} : undefined;
+        return (await host.call('checkpointGroup',{root,docs,branch:context.branch,accepted},{hostId})).sha;
+      }};
   }
   const refreshEntry = (threadId: string) => serial('handoff:' + threadId, async () => {
     await entry.refresh(threadId);
     if (entry.view(threadId).mode !== 'active') return;
     const run = handoff.latest(threadId);
-    if (!run || run.stopping) return;
+    if (!run || run.stopping || handoff.recovery(run)) return;
     if (['improving','plan_ready','implementing','verify','review'].includes(run.phase)) {
       try { await (run.phase === 'improving' ? improve : run.phase==='implementing'?results:run.phase==='verify'?verifier:run.phase==='review'?reviewer:ready).advance(run,improveContext(run)); }
       catch (e) {
-        const reason = e instanceof Error ? e.message : 'Ожидается результат Improve.';
-        if (handoff.get(run.id).revision === run.revision && run.reason !== reason)
-          handoff.transition({runId:run.id,phase:run.phase,revision:run.revision,eventId:'phase_wait-'+run.revision,decision:'waiting',basis:reason},{reason});
+        handoff.pause(handoff.get(run.id),e);
       }
       if (run.revision !== handoff.get(run.id).revision) bb.rpc.experimental_invalidate([threadTag(threadId)]);
     } else await planning.advance(threadId);
@@ -215,6 +207,39 @@ export default async function plugin(bb: BbPluginApi) {
       await wait(2000, undefined, { signal }).catch(error => { if (!signal.aborted) throw error; });
     }
   } });
+  bb.background.service('handoff-cleanup',{async start(signal){
+    while(!signal.aborted){
+      const ended=db.prepare(`SELECT r.value FROM handoff_runs r WHERE active=0 AND NOT EXISTS
+        (SELECT 1 FROM handoff_versions v WHERE v.runId=r.id AND v.kind='cleanup' AND v.version=CAST(json_extract(r.value,'$.revision') AS TEXT))`).all() as {value:string}[];
+      for(const row of ended){
+        if(signal.aborted)break;
+        const run=JSON.parse(row.value) as HandoffRun;
+        try {
+          await serial('handoff:'+run.threadId,async()=>{
+            if(handoff.get(run.id).revision!==run.revision)return;
+            const workers=db.prepare(`SELECT DISTINCT a.threadId FROM handoff_attempts a WHERE a.runId=? AND a.threadId IS NOT NULL AND
+              EXISTS (SELECT 1 FROM handoff_versions v JOIN handoff_attempts w ON w.id=v.version
+                WHERE v.runId=a.runId AND v.kind='worker_copy' AND w.environmentId=a.environmentId)
+              AND a.environmentId<>? AND EXISTS (SELECT 1 FROM handoff_versions r JOIN handoff_attempts w ON w.id=r.version
+                WHERE r.runId=a.runId AND r.kind='task_result' AND w.environmentId=a.environmentId AND json_extract(r.value,'$.applied')=1)`).all(run.id,run.environmentId) as {threadId:string}[];
+            for(const {threadId} of workers){
+              const thread=await bb.sdk.threads.get({threadId});
+              if(thread.parentThreadId===run.threadId && thread.projectId===run.projectId && !thread.archivedAt && !thread.deletedAt)
+                await bb.sdk.threads.archive({threadId});
+            }
+            // Done still supports owner-requested changes against the accepted snapshot.
+            if(run.phase!=='done'){
+              const env=await bb.sdk.environments.get({environmentId:run.environmentId});
+              if(env.hostId!==run.hostId || env.projectId!==run.projectId || !env.path)throw new Error('Недоступна исходная рабочая папка.');
+              await host.call('releaseCandidateFiles',{root:env.path,runId:run.id},{hostId:run.hostId});
+            }
+            reviewer.save(run,'cleanup',String(run.revision),true);
+          });
+        } catch(e){bb.log.warn('Handoff cleanup '+run.id+': '+errMessage(e));}
+      }
+      await wait(60000,undefined,{signal}).catch(error=>{if(!signal.aborted)throw error;});
+    }
+  }});
   const draftByThread = db.prepare('SELECT * FROM handoff_drafts WHERE threadId=?');
   const draftById = db.prepare('SELECT * FROM handoff_drafts WHERE id=? AND projectId=?');
   const admitDraft = db.prepare('UPDATE handoff_drafts SET admitted=1 WHERE id=? AND threadId=?');
@@ -456,8 +481,16 @@ export default async function plugin(bb: BbPluginApi) {
           return true;
         });
         try {
+          let providerSkills: string[] | undefined;
+          if (config.runtime === 'auto' && runtime.startsWith('acp-')) {
+            try {
+              const { commands } = await bb.sdk.projects.commands({ projectId: thread.projectId, environmentId: environment.id, provider: runtime });
+              providerSkills = [...new Set(commands.filter(c => c.source === 'skill' && c.origin === 'project' && !c.pluginId
+                && c.name.length <= 100 && /^aif(?:-[a-z0-9]+)*$/.test(c.name)).map(c => c.name))].sort().slice(0, 120);
+            } catch { providerSkills = []; }
+          }
           const collected = await host.call('collect', { root: environment.path!, target, phase: 'unknown', runtime, sourceRepo: config.sourceRepo,
-            checkUpdates: checkRemote, cachedVersions: local, upstreamRepo: config.upstreamRepo, upstreamRef: config.upstreamRef }, { hostId: environment.hostId });
+            ...(providerSkills && { providerSkills }), checkUpdates: checkRemote, cachedVersions: local, upstreamRepo: config.upstreamRepo, upstreamRef: config.upstreamRef }, { hostId: environment.hostId });
           if (!local) {
             const at = Date.now();
             db.prepare('INSERT INTO local_versions (key, at, value) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET at=excluded.at, value=excluded.value')
@@ -1060,7 +1093,7 @@ export default async function plugin(bb: BbPluginApi) {
       const out=run?.candidate?reviewer.read<{reason:string;commit:{status:string;sha:string|null};warnings:string[]}>(run,'terminal',run.candidate):null;
       const task=run?results.pendingCoordinatorTask(run):undefined;
       const settings=task&&run?improveContext(run).settings:null;
-      return {manual:!!(run && reviewer.read(run,'manual',String(run.revision))),
+      return {manual:!!(run && (handoff.recovery(run) || reviewer.read(run,'manual',String(run.revision)))),
         ...(task?{coordinatorTask:{id:task.id,title:task.title,canWaive:task.kind==='commit'&&settings?.git===false}}:{}),summary:out?[out.reason,'Коммит '+out.commit.status+(out.commit.sha?' '+out.commit.sha:''),...out.warnings,...results.coordinatorNotes(run!)].join(' · '):null,
         sources:run?runtime.attempts(run.id).flatMap(a=>a.threadId&&a.state==='completed'?[{role:a.role,threadId:a.threadId}]:[]):[]};
     },
@@ -1074,7 +1107,8 @@ export default async function plugin(bb: BbPluginApi) {
     outcomeAction:input=>serial('handoff:'+input.threadId,async()=>{
       const run=handoff.latest(input.threadId);
       if(!run||run.id!==input.runId||run.revision!==input.revision||run.stopping)throw new Error('Состояние Run изменилось.');
-      await reviewer.owner(run,improveContext(run),input.action,input.comment,()=>entry.reactivate(run));
+      if (input.action==='restart' && handoff.recovery(run)) handoff.resume(run,input.comment);
+      else await reviewer.owner(run,improveContext(run),input.action,input.comment,()=>entry.reactivate(run));
       bb.rpc.experimental_invalidate([threadTag(input.threadId)]);
       return handoff.get(run.id);
     }),
@@ -1114,7 +1148,11 @@ export default async function plugin(bb: BbPluginApi) {
       return failure?.error ? {...mode,reason:failure.error} : mode;
     },
     enableHandoff: ({ threadId, previous }) => serial('handoff:' + threadId, () => entry.enable(threadId, previous)),
-    stopHandoff: ({ threadId, toAif }) => serial('handoff:' + threadId, () => entry.stop(threadId, toAif)),
+    stopHandoff: ({ threadId, toAif, armedActivation }) => serial('handoff:' + threadId, async () => {
+      const current=entry.view(threadId);
+      if(armedActivation && (current.mode!=='armed' || current.activation!==armedActivation))return current;
+      return entry.stop(threadId,toAif);
+    }),
     handoffSettings: ({ threadId, scope }) => handoffSettings(threadId, scope),
     setThreadResearch: input => serial('handoff:' + input.threadId, () => entry.updateResearch(input.threadId,input.activation,input.patch)),
     setHandoffSettings: async input => {
@@ -1497,7 +1535,7 @@ export default async function plugin(bb: BbPluginApi) {
     let modeOn = false;
     try { modeOn = active.localAif ?? (binding?.route === 'factory' || getMode(ctx.project.id)); } catch (error) { bb.log.warn(`aif-chat: aif-mode read failed projectId=${ctx.project.id}: ${error instanceof Error ? error.message : String(error)}`); }
     const mode = shouldContribute({ enabled, modeOn, parentThreadId: ctx.thread.parentThreadId }) ? '\n\n' + aifModeInstructions() : '';
-    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. The directive renders real workflow buttons and read-only plan/check progress. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.' };
+    return { tools: ["aif_chat_status"], skills: [...PLUGIN_SKILLS], instructions: 'For AI Factory/AIFHub work, use aif_chat_status at workflow boundaries or explicit status requests and emit its previewDirective exactly once on its own line. BB displays workflow controls in the thread context card when available or in the reply otherwise. Do not wrap it in code. Report the phase actually reached, preserve exact owner handoffs and gate blocks. Never add a directive after a required final aif-gate-result or proposed_plan, or inside an exact-handoff-only response. Native Plan responses must end with the plan block; the persistent panel discovers the proposal without extra markup. Do not call for unrelated tasks or repeat unchanged cards. When asking the user to confirm scope or answer a clarification, wait for their answer without adding a workflow card. If awaitingUser is true or previewDirective is empty, emit no directive. Existing authorization persists; do not invent approval questions. Buttons are optional navigation, not required questions. No workflow action runs until the user clicks or has already authorized it. Plugin phase is a declaration; file reports are not proof of current PASS.' + mode + '\nПри самостоятельном вызове $aif-improve с отдельным +peer в начальных параметрах (в том числе после @пути) соблюдай правила проекта для +peer. --list только перечисляет планы. При конфликте с +check уточни выбор. Убери +peer и используй --no-check для основного анализа. Сохрани предложения отдельно. Поручи независимому рецензенту в свежем контексте только чтение полного плана, всех фаз, исходной задачи и предложений, даже пустых. Покажи ID, одобрение/уточнение/возражение и причины. Дождись выбора владельца (все, отдельные ID или ничего). Проверь зависимые и изменённые поправки повторно.' };
   });
   bb.ui.registerMentionProvider({
     id: 'handoff', label: 'Handoff', search: () => [],
